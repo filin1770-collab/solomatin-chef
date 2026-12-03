@@ -54,6 +54,101 @@
         }
     </script>
 
+    <!-- Ранний инициализатор CDN-зеркал и обработчика ошибок фото (до рендера первого <img>) -->
+    <script>
+        window.__preferredCdnMode = 'wsrv';
+
+        window.buildChefCdnUrl = function(rawUrl, width, mode) {
+            width = width || 800;
+            mode = mode || window.__preferredCdnMode || 'wsrv';
+            if (!rawUrl || typeof rawUrl !== 'string') return rawUrl;
+            if (rawUrl.startsWith('data:') || rawUrl.includes('placehold.co')) return rawUrl;
+
+            let cleanHostPath = rawUrl.replace(/'/g, '%27');
+            if (cleanHostPath.includes('wsrv.nl/?url=')) {
+                const m = cleanHostPath.match(/[?&]url=([^&]+)/);
+                if (m && m[1]) cleanHostPath = decodeURIComponent(m[1]);
+            } else if (cleanHostPath.includes('i0.wp.com/')) {
+                cleanHostPath = cleanHostPath.replace(/^https?:\/\/i0\.wp\.com\//i, '').split('?')[0];
+            } else {
+                cleanHostPath = cleanHostPath.replace(/^https?:\/\//i, '').split('?')[0];
+            }
+
+            if (mode === 'photon') {
+                return `https://i0.wp.com/${cleanHostPath}?w=${width}&quality=80&strip=all`;
+            }
+            if (mode === 'direct') {
+                return `https://${cleanHostPath}`;
+            }
+            return `https://wsrv.nl/?url=${encodeURIComponent(cleanHostPath)}&w=${width}&q=80&output=webp`;
+        };
+
+        window.switchAllImagesToFastCdn = function(targetMode) {
+            if (window.__preferredCdnMode === targetMode) return;
+            window.__preferredCdnMode = targetMode;
+
+            document.querySelectorAll('img').forEach(img => {
+                const src = img.getAttribute('src') || '';
+                if (src.includes('wsrv.nl') || src.includes('i0.wp.com') || src.includes('i.postimg.cc')) {
+                    const isSmallThumb = img.closest('#dishesGalleryStrip, #dishesList, #bakeryLookbookGrid, #dessertsLookbookGrid, #kitchenLookbookGrid');
+                    img.dataset.fallbackStep = targetMode === 'photon' ? '1' : '2';
+                    img.src = window.buildChefCdnUrl(src, isSmallThumb ? 450 : 950, targetMode);
+                }
+            });
+        };
+
+        window.handleChefPhotoError = function(imgEl, fallbackSvg) {
+            if (!imgEl) return;
+            const currentSrc = imgEl.getAttribute('src') || '';
+            const step = Number(imgEl.dataset.fallbackStep || '0');
+
+            if (step === 0) {
+                imgEl.dataset.fallbackStep = '1';
+                window.switchAllImagesToFastCdn('photon');
+                imgEl.src = window.buildChefCdnUrl(currentSrc, 650, 'photon');
+                return;
+            }
+
+            if (step === 1) {
+                imgEl.dataset.fallbackStep = '2';
+                imgEl.src = window.buildChefCdnUrl(currentSrc, 800, 'direct');
+                return;
+            }
+
+            imgEl.onerror = null;
+            if (fallbackSvg) {
+                imgEl.src = fallbackSvg;
+            }
+        };
+
+        // Быстрая проверка отклика основного CDN (если за 1.2 сек не ответил — сразу переключаем на i0.wp.com)
+        (function probeFastestCdn() {
+            const probe = new Image();
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (!settled) {
+                    settled = true;
+                    window.switchAllImagesToFastCdn('photon');
+                }
+            }, 1200);
+
+            probe.onload = () => {
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                }
+            };
+            probe.onerror = () => {
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    window.switchAllImagesToFastCdn('photon');
+                }
+            };
+            probe.src = 'https://wsrv.nl/?url=i.postimg.cc/s2cpL4B0/Unknown-3.jpg&w=60&q=50&output=webp';
+        })();
+    </script>
+
     <style>
         /* Базовые стили и кастомный скроллбар в молочно-оливково-древесной гамме */
         body {
@@ -1553,50 +1648,10 @@
             renderProjects();
 
             // 4. ВИТРИНА БЛЮД, КОРПУСНЫХ ДЕСЕРТОВ И ПЕКАРНИ
-            function normalizePhotoUrl(url, width = 1000) {
-                if (!url || typeof url !== 'string') return url;
-                if (url.startsWith('data:') || url.includes('wsrv.nl') || url.includes('i0.wp.com') || url.includes('placehold.co')) return url;
-                const safeDirect = url.replace(/'/g, '%27');
-                // Основной CDN-прокси wsrv.nl (Cloudflare); при блокировке на Windows автоматически сработает каскад зеркал в handleChefPhotoError
-                const withoutProtocol = safeDirect.replace(/^https?:\/\//i, '');
-                return `https://wsrv.nl/?url=${encodeURIComponent(withoutProtocol)}&w=${width}&q=85&output=webp`;
+            // Автоопределение самого быстрого CDN-зеркала для текущего устройства/сети (Windows/Mac/Mobile)
+            function normalizePhotoUrl(url, width = 800) {
+                return window.buildChefCdnUrl(url, width, window.__preferredCdnMode);
             }
-
-            // Многоступенчатый перехватчик ошибок загрузки для Windows/Safari/РФ-провайдеров:
-            // Шаг 1: wsrv.nl -> Шаг 2: WordPress Photon CDN (i0.wp.com) -> Шаг 3: прямая ссылка i.postimg.cc -> Шаг 4: SVG-заглушка
-            window.handleChefPhotoError = function(imgEl, fallbackSvg) {
-                if (!imgEl) return;
-                const currentSrc = imgEl.getAttribute('src') || '';
-                const step = Number(imgEl.dataset.fallbackStep || '0');
-
-                // Извлекаем исходный путь вида i.postimg.cc/.../file.jpg
-                let cleanHostPath = '';
-                if (currentSrc.includes('wsrv.nl/?url=')) {
-                    const match = currentSrc.match(/[?&]url=([^&]+)/);
-                    if (match && match[1]) cleanHostPath = decodeURIComponent(match[1]);
-                } else if (currentSrc.includes('i0.wp.com/')) {
-                    cleanHostPath = currentSrc.replace(/^https?:\/\/i0\.wp\.com\//i, '').split('?')[0];
-                } else if (currentSrc.includes('i.postimg.cc/')) {
-                    cleanHostPath = currentSrc.replace(/^https?:\/\//i, '').split('?')[0];
-                }
-
-                if (cleanHostPath && step === 0) {
-                    imgEl.dataset.fallbackStep = '1';
-                    imgEl.src = `https://i0.wp.com/${cleanHostPath}?w=900&quality=85`;
-                    return;
-                }
-
-                if (cleanHostPath && step === 1) {
-                    imgEl.dataset.fallbackStep = '2';
-                    imgEl.src = `https://${cleanHostPath}`;
-                    return;
-                }
-
-                imgEl.onerror = null;
-                if (fallbackSvg) {
-                    imgEl.src = fallbackSvg;
-                }
-            };
 
             function createDishFallbackSvg(dishId, dishName) {
                 const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600">
@@ -3351,20 +3406,18 @@
             ];
 
             bakeryPhotosData.forEach(item => {
-                signatureDishes.push({
-                    id: item.id,
-                    name: item.name,
-                    category: 'Пекарня и выпечка',
-                    course: item.course,
-                    weight: item.weight,
-                    foodCost: item.foodCost,
-                    localFileHint: '',
-                    customUrl: item.url,
-                    gallery: item.gallery,
-                    flavorProfile: item.flavorProfile,
-                    technique: item.technique,
-                    platingNote: item.platingNote
-                });
+                item.url = normalizePhotoUrl(item.url, 450);
+                if (item.gallery) item.gallery = item.gallery.map(u => normalizePhotoUrl(u, 450));
+            });
+
+            kitchenPhotosData.forEach(item => {
+                item.url = normalizePhotoUrl(item.url, 450);
+                if (item.gallery) item.gallery = item.gallery.map(u => normalizePhotoUrl(u, 450));
+            });
+
+            dessertPhotosData.forEach(item => {
+                item.url = normalizePhotoUrl(item.url, 450);
+                if (item.gallery) item.gallery = item.gallery.map(u => normalizePhotoUrl(u, 450));
             });
 
             // Привязываем финальные URL изображений, галереи и fallback SVG ко всем позициям каталога
@@ -3437,6 +3490,7 @@
                                 src="${imgs[0]}" 
                                 alt="${item.name}"
                                 loading="lazy"
+                                decoding="async"
                                 referrerpolicy="no-referrer"
                                 data-bakery-img="${item.id}"
                                 onerror="window.handleChefPhotoError(this, '${createDishFallbackSvg(item.id, item.name)}');"
@@ -3527,6 +3581,7 @@
                                 src="${imgs[0]}" 
                                 alt="${item.name}"
                                 loading="lazy"
+                                decoding="async"
                                 referrerpolicy="no-referrer"
                                 data-kitchen-img="${item.id}"
                                 onerror="window.handleChefPhotoError(this, '${createDishFallbackSvg(item.id, item.name)}');"
@@ -3617,6 +3672,7 @@
                                 src="${imgs[0]}" 
                                 alt="${item.name}"
                                 loading="lazy"
+                                decoding="async"
                                 referrerpolicy="no-referrer"
                                 data-dessert-img="${item.id}"
                                 onerror="window.handleChefPhotoError(this, '${createDishFallbackSvg(item.id, item.name)}');"
